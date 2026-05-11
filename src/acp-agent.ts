@@ -56,6 +56,7 @@ import {
   query,
   Settings,
   SDKAssistantMessageError,
+  SDKMessage,
   SDKMessageOrigin,
   SDKPartialAssistantMessage,
   SDKUserMessage,
@@ -144,6 +145,16 @@ type Session = {
   promptRunning: boolean;
   pendingMessages: Map<string, { resolve: (cancelled: boolean) => void; order: number }>;
   nextPendingOrder: number;
+  /** Between prompts, drains `query` so background-task output emitted by the
+   *  SDK after a turn ends doesn't accumulate in the iterator and contaminate
+   *  the next prompt's loop. Aborted when a new prompt begins; any message
+   *  caught in flight at abort time resolves `done` so the next prompt loop
+   *  can consume it instead of calling `query.next()` itself, avoiding two
+   *  concurrent consumers of the async iterator. */
+  idleDrainer: {
+    abort: AbortController;
+    done: Promise<SDKMessage | null>;
+  } | null;
   abortController: AbortController;
   emitRawSDKMessages: boolean | SDKMessageFilter[];
   /** Context window size of the last top-level assistant model, carried across
@@ -734,8 +745,14 @@ export class ClaudeAcpAgent implements Agent {
     const isLocalOnlyCommand =
       firstText.startsWith("/") && LOCAL_ONLY_COMMANDS.has(firstText.split(" ", 1)[0]);
 
+    session.input.push(userMessage);
+
+    let handback: SDKMessage | null = null;
     if (session.promptRunning) {
-      session.input.push(userMessage);
+      // Atomically queue the pending entry alongside the push, so the
+      // currently-running loop can match our user-replay and hand off.
+      // No drainer can be active while a prompt is running, so there's
+      // nothing to stop here.
       const order = session.nextPendingOrder++;
       const cancelled = await new Promise<boolean>((resolve) => {
         session.pendingMessages.set(promptUuid, { resolve, order });
@@ -744,7 +761,11 @@ export class ClaudeAcpAgent implements Agent {
         return { stopReason: "cancelled" };
       }
     } else {
-      session.input.push(userMessage);
+      // The push above wakes the SDK; the idle drainer's pending
+      // `query.next()` then resolves, letting `stopIdleDrainer` complete
+      // without racing this prompt's consumer of the iterator. Any message
+      // caught in flight at abort time becomes the loop's first message.
+      handback = await this.stopIdleDrainer(session);
     }
 
     session.promptRunning = true;
@@ -753,7 +774,14 @@ export class ClaudeAcpAgent implements Agent {
 
     try {
       while (true) {
-        const { value: message, done } = await session.query.next();
+        let message: SDKMessage | void | undefined;
+        let done: boolean | undefined = false;
+        if (handback) {
+          message = handback;
+          handback = null;
+        } else {
+          ({ value: message, done } = await session.query.next());
+        }
 
         if (done || !message) {
           if (session.cancelled) {
@@ -832,7 +860,9 @@ export class ClaudeAcpAgent implements Agent {
               }
               case "session_state_changed": {
                 if (message.state === "idle") {
-                  return { stopReason, usage: sessionUsage(session) };
+                  const response = { stopReason, usage: sessionUsage(session) };
+                  this.startIdleDrainer(session);
+                  return response;
                 }
                 break;
               }
@@ -1216,6 +1246,43 @@ export class ClaudeAcpAgent implements Agent {
     }
     session.pendingMessages.clear();
     await session.query.interrupt();
+    // Signal the idle drainer (if any) to exit. We don't await it here:
+    // with an idle SDK there may be no further emission to unblock its
+    // pending `query.next()`. The next `prompt()` pushes a user message
+    // before awaiting the drainer, which guarantees progress.
+    session.idleDrainer?.abort.abort();
+  }
+
+  private startIdleDrainer(session: Session): void {
+    const abort = new AbortController();
+    const done = (async (): Promise<SDKMessage | null> => {
+      while (!abort.signal.aborted) {
+        let result: IteratorResult<SDKMessage>;
+        try {
+          result = await session.query.next();
+        } catch {
+          return null;
+        }
+        if (result.done || !result.value) {
+          return null;
+        }
+        if (abort.signal.aborted) {
+          return result.value;
+        }
+      }
+      return null;
+    })();
+    session.idleDrainer = { abort, done };
+  }
+
+  private async stopIdleDrainer(session: Session): Promise<SDKMessage | null> {
+    const drainer = session.idleDrainer;
+    if (!drainer) {
+      return null;
+    }
+    session.idleDrainer = null;
+    drainer.abort.abort();
+    return drainer.done;
   }
 
   /** Cleanly tear down a session: cancel in-flight work, dispose resources,
@@ -2043,6 +2110,7 @@ export class ClaudeAcpAgent implements Agent {
       promptRunning: false,
       pendingMessages: new Map(),
       nextPendingOrder: 0,
+      idleDrainer: null,
       abortController,
       emitRawSDKMessages: sessionMeta?.claudeCode?.emitRawSDKMessages ?? false,
       contextWindowSize:

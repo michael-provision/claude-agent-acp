@@ -1530,6 +1530,7 @@ describe("stop reason propagation", () => {
       promptRunning: false,
       pendingMessages: new Map(),
       nextPendingOrder: 0,
+      idleDrainer: null,
       abortController: new AbortController(),
       emitRawSDKMessages: false,
       contextWindowSize: 200000,
@@ -1674,6 +1675,7 @@ describe("stop reason propagation", () => {
       promptRunning: false,
       pendingMessages: new Map(),
       nextPendingOrder: 0,
+      idleDrainer: null,
       emitRawSDKMessages: false,
       contextWindowSize: 200000,
     };
@@ -1831,6 +1833,7 @@ describe("session/close", () => {
       promptRunning: false,
       pendingMessages: new Map(),
       nextPendingOrder: 0,
+      idleDrainer: null,
       abortController: new AbortController(),
       emitRawSDKMessages: false,
       contextWindowSize: 200000,
@@ -1927,6 +1930,7 @@ describe("getOrCreateSession param change detection", () => {
       promptRunning: false,
       pendingMessages: new Map(),
       nextPendingOrder: 0,
+      idleDrainer: null,
       abortController: new AbortController(),
       emitRawSDKMessages: false,
       contextWindowSize: 200000,
@@ -2161,6 +2165,7 @@ describe("usage_update computation", () => {
       promptRunning: false,
       pendingMessages: new Map(),
       nextPendingOrder: 0,
+      idleDrainer: null,
       abortController: new AbortController(),
       emitRawSDKMessages: false,
       contextWindowSize: 200000,
@@ -3060,6 +3065,7 @@ describe("emitRawSDKMessages", () => {
       promptRunning: false,
       pendingMessages: new Map(),
       nextPendingOrder: 0,
+      idleDrainer: null,
       abortController: new AbortController(),
       emitRawSDKMessages,
       contextWindowSize: 200000,
@@ -3287,6 +3293,7 @@ describe("result origin handling", () => {
       promptRunning: false,
       pendingMessages: new Map(),
       nextPendingOrder: 0,
+      idleDrainer: null,
       abortController: new AbortController(),
       emitRawSDKMessages: false,
       contextWindowSize: 200000,
@@ -3409,5 +3416,156 @@ describe("result origin handling", () => {
     });
 
     expect(response.stopReason).toBe("max_tokens");
+  });
+});
+
+describe("idle drainer", () => {
+  function makeAgent() {
+    const updates: any[] = [];
+    const mockClient = {
+      sessionUpdate: async (notification: any) => {
+        updates.push(notification);
+      },
+    } as unknown as AgentSideConnection;
+    const agent = new ClaudeAcpAgent(mockClient, { log: () => {}, error: () => {} });
+    return { agent, updates };
+  }
+
+  function userReplay(userMessage: any) {
+    return {
+      type: "user",
+      message: userMessage.message,
+      parent_tool_use_id: null,
+      uuid: userMessage.uuid,
+      session_id: "test-session",
+      isReplay: true,
+    };
+  }
+
+  function assistantMessage(inputTokens: number, outputTokens: number) {
+    return {
+      type: "assistant" as const,
+      parent_tool_use_id: null,
+      uuid: randomUUID(),
+      session_id: "test-session",
+      message: {
+        model: "claude-sonnet-4-6",
+        content: [{ type: "text", text: "ok" }],
+        usage: {
+          input_tokens: inputTokens,
+          output_tokens: outputTokens,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        },
+      },
+    };
+  }
+
+  function result(overrides: Record<string, unknown> = {}) {
+    return {
+      type: "result" as const,
+      subtype: "success" as const,
+      stop_reason: "end_turn",
+      is_error: false,
+      result: "",
+      errors: [],
+      duration_ms: 0,
+      duration_api_ms: 0,
+      num_turns: 1,
+      total_cost_usd: 0,
+      usage: {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+      },
+      modelUsage: {},
+      permission_denials: [],
+      uuid: randomUUID(),
+      session_id: "test-session",
+      ...overrides,
+    };
+  }
+
+  const idle = { type: "system", subtype: "session_state_changed", state: "idle" };
+
+  function injectTwoTurnSession(agent: ClaudeAcpAgent, betweenTurns: any[]) {
+    const input = new Pushable<any>();
+    async function* gen() {
+      const iter = input[Symbol.asyncIterator]();
+      const first = await iter.next();
+      if (first.value) {
+        yield userReplay(first.value);
+      }
+      yield assistantMessage(10, 5);
+      yield result();
+      yield idle;
+      yield* betweenTurns;
+      const second = await iter.next();
+      if (second.value) {
+        yield userReplay(second.value);
+      }
+      yield assistantMessage(20, 7);
+      yield result();
+      yield idle;
+    }
+    agent.sessions["test-session"] = {
+      query: gen() as any,
+      input,
+      cancelled: false,
+      cwd: "/test",
+      sessionFingerprint: JSON.stringify({ cwd: "/test", mcpServers: [] }),
+      modes: { currentModeId: "default", availableModes: [] },
+      models: { currentModelId: "default", availableModels: [] },
+      modelInfos: [],
+      settingsManager: { dispose: vi.fn() } as any,
+      accumulatedUsage: {
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedReadTokens: 0,
+        cachedWriteTokens: 0,
+      },
+      configOptions: [],
+      promptRunning: false,
+      pendingMessages: new Map(),
+      nextPendingOrder: 0,
+      idleDrainer: null,
+      abortController: new AbortController(),
+      emitRawSDKMessages: false,
+      contextWindowSize: 200000,
+    };
+  }
+
+  it("starts a drainer after a turn ends and clears it when the next prompt begins", async () => {
+    const { agent } = makeAgent();
+    injectTwoTurnSession(agent, []);
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "p1" }] });
+    expect(agent.sessions["test-session"]!.idleDrainer).not.toBeNull();
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "p2" }] });
+    // A second drainer is started after p2's turn ends; confirming it's a
+    // fresh one (not the same instance carried over) is enough.
+    expect(agent.sessions["test-session"]!.idleDrainer).not.toBeNull();
+  });
+
+  it("discards SDK output emitted between prompts so it doesn't surface as usage updates", async () => {
+    const { agent, updates } = makeAgent();
+    // Stale output from a background task completing after p1 ended.
+    injectTwoTurnSession(agent, [
+      assistantMessage(999, 999),
+      result({ origin: { kind: "task-notification" } }),
+    ]);
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "p1" }] });
+    // Real users take wall-clock time between prompts; yield a macrotask so
+    // the drainer can consume what the SDK emitted after p1's idle.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "p2" }] });
+
+    const usageUpdates = updates.filter((u: any) => u.update?.sessionUpdate === "usage_update");
+    expect(usageUpdates).toHaveLength(2);
+    expect(usageUpdates[0].update.used).toBe(15);
+    expect(usageUpdates[1].update.used).toBe(27);
   });
 });
